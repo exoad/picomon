@@ -1,0 +1,138 @@
+// A transmitter's calibration, measured on the host: for each channel the resting center, the two ends and a dead
+// band sized from the jitter at rest. Trims and end points move all of them, so nothing is assumed: a stick reads
+// -1000 to 1000 only through a measured axis.
+
+pub STICK_MAX: Int64 = 1000
+// The dead band is the rest spread plus this margin, in us.
+pub BAND_MARGIN_US: Int64 = 2
+// A held offset this far past the band (or less) for DRIFT_MS looks like a moved trim, not a stick move.
+pub TRIM_WINDOW_US: Int64 = 60
+pub DRIFT_MS: Int64 = 2000
+pub CAL_HEADER: Str = "picomon-rc-cal 1"
+
+pub Axis: Any {
+    pub center: Int64
+    pub lo: Int64
+    pub hi: Int64
+    pub band: Int64
+}
+
+// Stands in for an axis that is not there; it is not valid.
+pub NO_AXIS: Axis { 0, 0, 0, 0 }
+
+pub Cal: Any {
+    pub date: Str
+    pub ch1: Axis
+    pub ch2: Axis
+}
+
+// Whether the axis has room to move on both sides of its dead band.
+pub axisValid: (a: Axis) Bool {
+    a.band >= 0 && a.center - a.lo > a.band && a.hi - a.center > a.band
+}
+
+pub bandFor: (spreadUs: Int64) Int64 {
+    spreadUs + BAND_MARGIN_US
+}
+
+// A width as a stick from -1000 to 1000: 0 inside the dead band, each side scaled by its own measured travel, clamped
+// past the ends. An invalid axis reads 0.
+pub stick: (widthUs: Int64, a: Axis) Int64 {
+    d: Int64 = widthUs - a.center
+    mag: Int64 = d < 0 ? -d : d
+    travel: Int64 = (d < 0 ? a.center - a.lo : a.hi - a.center) - a.band
+    scaled: Int64 = !axisValid(a) || mag <= a.band ? 0 : (mag - a.band) * STICK_MAX / travel
+    capped: Int64 = scaled > STICK_MAX ? STICK_MAX : scaled
+    d < 0 ? -capped : capped
+}
+
+pub mean: (xs: List<Int64>) Int64 {
+    xs.sum() / xs.size() as Int64
+}
+
+// An axis from the samples of three windows: the stick at rest, and held at each end (in either order). Null when a
+// window is empty, the ends are on the same side of center, or the result is not valid.
+pub buildAxis: (rest: List<Int64>, endA: List<Int64>, endB: List<Int64>) Maybe<Axis> {
+    result: Mutable<Maybe<Axis>> = null
+    if !rest.isEmpty() && !endA.isEmpty() && !endB.isEmpty() {
+        center: Int64 = mean(rest)
+        spread: Int64 = rest.maxOrNull().unwrapOr(0) - rest.minOrNull().unwrapOr(0)
+        aLow: Bool = mean(endA) < center
+        bLow: Bool = mean(endB) < center
+        if aLow != bLow {
+            low: List<Int64> = aLow ? endA : endB
+            high: List<Int64> = aLow ? endB : endA
+            axis: Axis { center, low.minOrNull().unwrapOr(center), high.maxOrNull().unwrapOr(center), bandFor(spread) }
+            if axisValid(axis) {
+                result = axis
+            }
+        }
+    }
+    result
+}
+
+axisLine: (name: Str, a: Axis) Str {
+    "${name} center=${a.center} lo=${a.lo} hi=${a.hi} band=${a.band}\n"
+}
+
+// The calibration file: a version line, the date (YYYY-MM-DD), one line per channel.
+pub calText: (date: Str, ch1: Axis, ch2: Axis) Str {
+    "${CAL_HEADER}\ndate=${date}\n${axisLine("ch1", ch1)}${axisLine("ch2", ch2)}"
+}
+
+field: (part: Str, key: Str) Maybe<Int64> {
+    part.startsWith("${key}=") ? part.substring(key.length() + 1, part.length()).toInt64() : null
+}
+
+parseAxis: (text: Str, name: Str) Maybe<Axis> {
+    parts: List<Str> = text.trim().split(" ")
+    result: Mutable<Maybe<Axis>> = null
+    if parts.size() == 5 && parts[0] == name {
+        c: Maybe<Int64> = field(parts[1], "center")
+        l: Maybe<Int64> = field(parts[2], "lo")
+        h: Maybe<Int64> = field(parts[3], "hi")
+        b: Maybe<Int64> = field(parts[4], "band")
+        if !c.isNull() && !l.isNull() && !h.isNull() && !b.isNull() {
+            axis: Axis { c.unwrapOr(0), l.unwrapOr(0), h.unwrapOr(0), b.unwrapOr(0) }
+            if axisValid(axis) {
+                result = axis
+            }
+        }
+    }
+    result
+}
+
+// A calibration file read back; null for another version, a missing line or an invalid axis.
+pub parseCal: (text: Str) Maybe<Cal> {
+    rows: List<Str> = text.split("\n")
+    result: Mutable<Maybe<Cal>> = null
+    if rows.size() >= 4 && rows[0] == CAL_HEADER && rows[1].startsWith("date=") {
+        a1: Maybe<Axis> = parseAxis(rows[2], "ch1")
+        a2: Maybe<Axis> = parseAxis(rows[3], "ch2")
+        if !a1.isNull() && !a2.isNull() {
+            result = Cal { rows[1].substring(5, rows[1].length()), a1.unwrapOr(NO_AXIS), a2.unwrapOr(NO_AXIS) }
+        }
+    }
+    result
+}
+
+// Watches one channel for a held offset from the saved center: past the dead band but inside the trim window, steady
+// for DRIFT_MS. feed answers true while that has held that long. A stale channel, a move out of the window or a return
+// to the band starts the count over.
+pub DriftWatch: Mutable<Any> {
+    sinceMs: Mutable<Int64> = 0
+    counting: Mutable<Bool> = false
+
+    pub @_mutates feed: (widthUs: Int64, ok: Bool, nowMs: Int64, a: Axis) Bool {
+        d: Int64 = widthUs - a.center
+        off: Int64 = d < 0 ? -d : d
+        inWindow: Bool = ok && off > a.band && off <= a.band + TRIM_WINDOW_US
+        if !inWindow {
+            counting = false
+        } else if !counting {
+            counting = true
+            sinceMs = nowMs
+        }
+        counting && nowMs - sinceMs >= DRIFT_MS
+    }
+}

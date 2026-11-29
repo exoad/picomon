@@ -9,3 +9,4 @@ compile_commands.json
 *.kira.cpp
 kira.gen.manifest
 lib/
+rc-cal.txt

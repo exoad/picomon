@@ -7,3 +7,7 @@
 <div align="center">
   <sub><em>Written in <a href="https://github.com/exoad/kira">Kira</a>; needs the Kira compiler to build.</em></sub>
 </div>
+
+<div align="center">
+  <sub><em>RC reader: <code>pio run -e rcread -t upload</code> on a Pico 2 W with a receiver on GP14 and GP15, then <code>tools\rcmon\rcmon.cmd measure</code> and <code>watch</code> on the laptop.</em></sub>
+</div>

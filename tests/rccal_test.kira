@@ -1,0 +1,115 @@
+kira.test as test
+rp2350.rccal.Axis as Axis
+rp2350.rccal.Cal as Cal
+rp2350.rccal.DriftWatch as DriftWatch
+rp2350.rccal.axisValid as axisValid
+rp2350.rccal.stick as stick
+rp2350.rccal.bandFor as bandFor
+rp2350.rccal.buildAxis as buildAxis
+rp2350.rccal.calText as calText
+rp2350.rccal.parseCal as parseCal
+
+// rccal_test: a transmitter's measured calibration (center, ends, dead band), its file and drift.
+
+EVEN: Axis { 1500, 1000, 2000, 4 }
+SKEWED: Axis { 1520, 1100, 1900, 6 }
+
+theStickUsesTheMeasuredCenterAndEnds: (t: Suite) Void {
+    t.check(stick(1500, EVEN) == 0, "center is 0")
+    t.check(stick(1504, EVEN) == 0 && stick(1496, EVEN) == 0, "inside the dead band is 0")
+    t.check(stick(1505, EVEN) == 2 && stick(1495, EVEN) == -2, "one us past the band starts moving")
+    t.check(stick(2000, EVEN) == 1000 && stick(1000, EVEN) == -1000, "the measured ends are full scale")
+    t.check(stick(2100, EVEN) == 1000 && stick(900, EVEN) == -1000, "past the ends clamps")
+    t.check(stick(1520, SKEWED) == 0, "a trimmed center reads 0")
+    t.check(stick(1900, SKEWED) == 1000 && stick(1100, SKEWED) == -1000, "each end is full scale on its own")
+    t.check(stick(1710, SKEWED) == 491, "the high side scales by its own travel")
+    t.check(stick(1330, SKEWED) == -444, "the low side scales by its own, shorter, travel")
+}
+
+anAxisMustHaveRoomOnBothSides: (t: Suite) Void {
+    t.check(axisValid(EVEN) && axisValid(SKEWED), "the measured axes are valid")
+    t.check(!axisValid(Axis { 1500, 1500, 2000, 4 }), "a low end at center is not valid")
+    t.check(!axisValid(Axis { 1500, 1000, 1500, 4 }), "a high end at center is not valid")
+    t.check(!axisValid(Axis { 1500, 1000, 2000, -1 }), "a negative band is not valid")
+    t.check(!axisValid(Axis { 1500, 1496, 2000, 4 }), "a low end inside the band is not valid")
+    t.check(!axisValid(Axis { 1500, 1000, 1504, 4 }), "a high end inside the band is not valid")
+    t.check(axisValid(Axis { 1500, 1000, 1505, 4 }), "a high end one us past the band is valid")
+    t.check(stick(1800, Axis { 1500, 1500, 2000, 4 }) == 0, "an invalid axis reads 0, never a divide by zero")
+}
+
+theBandIsTheRestSpreadPlusMargin: (t: Suite) Void {
+    t.check(bandFor(0) == 2, "no jitter still gets a 2 us band")
+    t.check(bandFor(4) == 6, "4 us of spread gives 6")
+}
+
+anAxisIsBuiltFromThreeWindows: (t: Suite) Void {
+    rest: List<Int64> = @listOf(1500, 1502, 1498, 1500, 1501, 1499)
+    left: List<Int64> = @listOf(1200, 1000, 1050)
+    right: List<Int64> = @listOf(1900, 2000, 1950)
+    a: Maybe<Axis> = buildAxis(rest, left, right)
+    t.check(!a.isNull(), "rest and both ends build an axis")
+    if !a.isNull() {
+        t.check(a.value.center == 1500, "the center is the mean at rest")
+        t.check(a.value.lo == 1000 && a.value.hi == 2000, "the ends are the extremes, whichever window came first")
+        t.check(a.value.band == 6, "the band is the 4 us rest spread plus 2")
+    }
+    b: Maybe<Axis> = buildAxis(rest, right, left)
+    t.check(!b.isNull() && b.value.lo == 1000 && b.value.hi == 2000, "the two ends may come in either order")
+    t.check(buildAxis(rest, left, @listOf(1100, 1050)).isNull(), "two ends on the same side are refused")
+    t.check(buildAxis(@listOf(), left, right).isNull(), "no rest samples are refused")
+    t.check(buildAxis(rest, @listOf(), right).isNull(), "an empty end window is refused")
+    t.check(!buildAxis(@listOf(1500, 1600), left, right).isNull(), "a wide but valid spread is kept")
+    t.check(buildAxis(@listOf(1490, 1510), @listOf(1490), right).isNull(), "a band that swallows an end is refused")
+}
+
+aCalibrationFileRoundTrips: (t: Suite) Void {
+    text: Str = calText("2026-11-29", EVEN, SKEWED)
+    t.checkStr(text, "picomon-rc-cal 1\ndate=2026-11-29\nch1 center=1500 lo=1000 hi=2000 band=4\nch2 center=1520 lo=1100 hi=1900 band=6\n", "the file is fixed text")
+    c: Maybe<Cal> = parseCal(text)
+    t.check(!c.isNull(), "the file reads back")
+    if !c.isNull() {
+        t.checkStr(c.value.date, "2026-11-29", "the date comes back")
+        t.check(c.value.ch1.center == 1500 && c.value.ch1.hi == 2000, "channel 1 comes back")
+        t.check(c.value.ch2.lo == 1100 && c.value.ch2.band == 6, "channel 2 comes back")
+    }
+    t.check(parseCal(text.replace("rc-cal 1", "rc-cal 2")).isNull(), "another version is refused")
+    t.check(parseCal(text.replace("lo=1100", "lo=1600")).isNull(), "an invalid axis is refused")
+    t.check(parseCal(text.replace("ch2 center=1520 lo=1100 hi=1900 band=6\n", "")).isNull(), "a missing channel is refused")
+    t.check(parseCal(text.replace("band=4", "band=x")).isNull(), "a field that is not a number is refused")
+    t.check(parseCal("").isNull(), "an empty file is refused")
+}
+
+aMovedTrimIsNoticedAfterTwoSeconds: (t: Suite) Void {
+    w: Mutable<DriftWatch> { }
+    t.check(!w.feed(1530, true, 0, EVEN), "an offset just starts the watch")
+    t.check(!w.feed(1530, true, 1999, EVEN), "it is not yet two seconds")
+    t.check(w.feed(1531, true, 2000, EVEN), "two seconds steady off center is a moved trim")
+    t.check(!w.feed(1500, true, 2100, EVEN), "back at center clears it")
+    t.check(!w.feed(1530, true, 2200, EVEN), "and the count starts over")
+    t.check(!w.feed(1530, true, 4199, EVEN), "one ms short again")
+    t.check(w.feed(1530, true, 4200, EVEN), "then noticed")
+}
+
+aDeliberateStickMoveIsNotATrim: (t: Suite) Void {
+    w: Mutable<DriftWatch> { }
+    w.feed(1530, true, 0, EVEN)
+    t.check(!w.feed(1700, true, 1500, EVEN), "a big move leaves the window")
+    t.check(!w.feed(1530, true, 3000, EVEN), "and coming back restarts the count")
+    t.check(!w.feed(1504, true, 3100, EVEN), "inside the band never counts")
+    w.feed(1530, true, 3200, EVEN)
+    t.check(!w.feed(1530, false, 6000, EVEN), "a stale channel never counts")
+    t.check(!w.feed(1530, true, 6100, EVEN), "and clears the watch")
+}
+
+
+pub main: () Int32 {
+    t: Suite { title = "rccal_test - RC calibration (stick, axis, file, drift)" }
+    theStickUsesTheMeasuredCenterAndEnds(t)
+    anAxisMustHaveRoomOnBothSides(t)
+    theBandIsTheRestSpreadPlusMargin(t)
+    anAxisIsBuiltFromThreeWindows(t)
+    aCalibrationFileRoundTrips(t)
+    aMovedTrimIsNoticedAfterTwoSeconds(t)
+    aDeliberateStickMoveIsNotATrim(t)
+    t.finish()
+}

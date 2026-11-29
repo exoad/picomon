@@ -1,0 +1,8 @@
+// The RC reader's laptop side: live readout and calibration of the receiver channels the rcread firmware reports.
+PROJECT: Project { } with {
+    name = "rcmon"
+    srcDir = "src"
+    target = "py"
+    types = "strict"
+    dependencies = @mapOf("kira_stdlib", "../../vendor/kira/kira", "rp2350", "../../rp2350")
+}

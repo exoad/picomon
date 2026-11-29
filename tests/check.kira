@@ -2,7 +2,7 @@ KIRA: Str = "..\\vendor\\kira\\build\\install\\kira\\bin\\kira.bat"
 KIRA_ROOT: Str = "vendor\\kira\\build\\install\\kira\\bin\\kira.bat"
 PY: Str = ".venv\\Scripts\\python.exe"
 PIO: Str = ".venv\\Scripts\\python.exe -m platformio"
-ENVS: List<Str> = @listOf("pico2", "pico2_w", "beetle")
+ENVS: List<Str> = @listOf("pico2", "pico2_w", "beetle", "rcread")
 
 runProgram: (argv: List<Str>) Int32 {
     p: Maybe<Process> = spawnProcess(argv)
@@ -34,6 +34,8 @@ pub main: () Int32 {
     ok: Mutable<Bool> = true
     ok = step("compile library and tests (py)", runQuiet("cd /d tests && ${KIRA} --target py")) && ok
     ok = step("host tests", runQuiet("${PY} tests\\rp2350_test_kira.py")) && ok
+    ok = step("rc pulse tests", runQuiet("${PY} tests\\rcpulse_test_kira.py")) && ok
+    ok = step("rc calibration tests", runQuiet("${PY} tests\\rccal_test_kira.py")) && ok
     ok = step("compile firmware (cpp)", runQuiet("${KIRA_ROOT} --target cpp")) && ok
     for e: Str in ENVS {
         ok = step("build firmware ${e}", runQuiet("${PIO} run -e ${e}")) && ok

@@ -1,0 +1,115 @@
+// RC receiver channels: a servo-style pulse (about 1000 to 2000 us high every 20 ms, but a transmitter's trims and end
+// points move that) measured from the two edges of its pin. Widths outside the limits are rejected, a channel with no
+// good pulse for 100 ms is stale, and a reading is one line of raw microseconds a host can parse. What a width means
+// (center, ends) is the host's to measure: see rccal.
+
+pub MIN_US: Int64 = 800
+pub MAX_US: Int64 = 2200
+pub STALE_US: Int64 = 100000
+// A line longer than this many bytes is not a reading.
+pub MAX_LINE: Size = 200
+
+// One channel. edge is called on every change of its pin (level true is a rising edge), from an interrupt, so it only
+// stores numbers. widthUs and lastGoodUs hold the last good pulse and the clock when it ended.
+pub Channel: Mutable<Any> {
+    riseUs: Mutable<Int64> = 0
+    high: Mutable<Bool> = false
+    width: Mutable<Int64> = 0
+    goodUs: Mutable<Int64> = 0
+    seen: Mutable<Bool> = false
+
+    pub @_mutates edge: (level: Bool, nowUs: Int64) Void {
+        if level {
+            riseUs = nowUs
+            high = true
+        } else if high {
+            high = false
+            w: Int64 = nowUs - riseUs
+            if w >= MIN_US && w <= MAX_US {
+                width = w
+                goodUs = nowUs
+                seen = true
+            }
+        }
+    }
+
+    // The last good width, 0 before the first.
+    pub widthUs: () Int64 {
+        width
+    }
+
+    // The clock when the last good pulse ended.
+    pub lastGoodUs: () Int64 {
+        goodUs
+    }
+
+    // Whether a good pulse ended within the last 100 ms.
+    pub fresh: (nowUs: Int64) Bool {
+        seen && nowUs - goodUs <= STALE_US
+    }
+}
+
+flag: (ok: Bool) Int32 {
+    ok ? 1 : 0
+}
+
+// One reading as a line of text: both raw widths, whether each is ok, and the clock in microseconds.
+pub line: (ch1: Int64, ok1: Bool, ch2: Int64, ok2: Bool, tUs: Int64) Str {
+    "RC ch1=${ch1} ok1=${flag(ok1)} ch2=${ch2} ok2=${flag(ok2)} t=${tUs}"
+}
+
+pub Reading: Any {
+    pub ch1: Int64
+    pub ok1: Bool
+    pub ch2: Int64
+    pub ok2: Bool
+    pub t: Int64
+}
+
+// The number after key= in a part such as "ch1=1500", null when the part has another key.
+valueOf: (part: Str, key: Str) Maybe<Int64> {
+    part.startsWith("${key}=") ? part.substring(key.length() + 1, part.length()).toInt64() : null
+}
+
+// A line made by line() read back, null for anything else.
+pub parse: (text: Str) Maybe<Reading> {
+    parts: List<Str> = text.trim().split(" ")
+    result: Mutable<Maybe<Reading>> = null
+    if parts.size() == 6 && parts[0] == "RC" {
+        a: Maybe<Int64> = valueOf(parts[1], "ch1")
+        fa: Maybe<Int64> = valueOf(parts[2], "ok1")
+        b: Maybe<Int64> = valueOf(parts[3], "ch2")
+        fb: Maybe<Int64> = valueOf(parts[4], "ok2")
+        c: Maybe<Int64> = valueOf(parts[5], "t")
+        complete: Bool = !a.isNull() && !fa.isNull() && !b.isNull() && !fb.isNull() && !c.isNull()
+        if complete && fa.unwrapOr(-1) >= 0 && fa.unwrapOr(-1) <= 1 && fb.unwrapOr(-1) >= 0 && fb.unwrapOr(-1) <= 1 {
+            result = Reading { a.unwrapOr(0), fa.unwrapOr(0) == 1, b.unwrapOr(0), fb.unwrapOr(0) == 1, c.unwrapOr(0) }
+        }
+    }
+    result
+}
+
+// Splits a byte stream into lines at each newline, dropping carriage returns and any line past MAX_LINE.
+pub LineBuf: Mutable<Any> {
+    buf: Mutable<List<UInt8>> { }
+    over: Mutable<Bool> = false
+
+    // The line this byte ended, null while one is unfinished (or was too long).
+    pub @_mutates feed: (b: UInt8) Maybe<Str> {
+        result: Mutable<Maybe<Str>> = null
+        if b == 10 {
+            if !over {
+                result = Str.of(buf.view())
+            }
+            buf.clear()
+            over = false
+        } else if b != 13 {
+            if buf.size() >= MAX_LINE {
+                over = true
+            } else {
+                buf.add(b)
+            }
+        }
+        result
+    }
+}

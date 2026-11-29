@@ -1,0 +1,256 @@
+// rcmon: reads the rcread firmware's lines from its USB serial port.
+//   rcmon watch   [PORT]   a live one-line readout (the default): raw microseconds, the stick through the saved
+//                          calibration, ok or stale, and a warning when a trim looks moved
+//   rcmon measure [PORT]   records the resting center and jitter and each stick's two ends, saves rc-cal.txt, prints a table
+// Nothing about a transmitter is assumed: its trims and end points move the center and the ends, so the numbers come from
+// measuring. The calibration file lives in the folder rcmon runs from.
+
+kira.os as os
+kira.time as time
+rp2350.rcpulse.LineBuf as LineBuf
+rp2350.rcpulse.Reading as Reading
+rp2350.rcpulse.parse as parse
+rp2350.rccal.Axis as Axis
+rp2350.rccal.Cal as Cal
+rp2350.rccal.DriftWatch as DriftWatch
+rp2350.rccal.NO_AXIS as NO_AXIS
+rp2350.rccal.buildAxis as buildAxis
+rp2350.rccal.mean as mean
+rp2350.rccal.calText as calText
+rp2350.rccal.parseCal as parseCal
+rp2350.rccal.stick as stick
+
+DEFAULT_PORT: Str = "COM13"
+CAL_FILE: Str = "rc-cal.txt"
+BAUD: Int32 = 115200
+LINE_WIDTH: Size = 118
+SILENCE_MS: Int64 = 1000
+COUNTDOWN_S: Int32 = 3
+WINDOW_MS: Int64 = 4000
+MIN_SAMPLES: Size = 30
+
+// The port and what has been read from it.
+Link: Mutable<Any> {
+    port: Mutable<Serial> { }
+    lines: Mutable<LineBuf> { }
+
+    pub @_mutates open: (path: Str) Bool {
+        port.open(path, BAUD)
+    }
+
+    // The newest reading that arrived within timeoutMs, null when none did. A port that fails is reported by lastError.
+    pub @_mutates poll: (timeoutMs: Int64) Maybe<Reading> {
+        latest: Mutable<Maybe<Reading>> = null
+        raw: Mutable<List<UInt8>> = @listOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        n: Int64 = port.read(raw.from(0), timeoutMs)
+        for i: Size in 0..(n > 0 ? n as Size : 0) {
+            text: Maybe<Str> = lines.feed(raw[i])
+            if !text.isNull() {
+                parsed: Maybe<Reading> = parse(text.unwrapOr(""))
+                if !parsed.isNull() {
+                    latest = parsed
+                }
+            }
+        }
+        latest
+    }
+}
+
+pad: (text: Str, width: Size) Str {
+    out: Mutable<Str> = text
+    for i: Size in text.length()..width {
+        out = "${out} "
+    }
+    out
+}
+
+signed: (n: Int64) Str {
+    n >= 0 ? "+${n}" : "${n}"
+}
+
+// One channel's part of the readout.
+channelText: (name: Str, width: Int64, ok: Bool, axis: Maybe<Axis>) Str {
+    us: Str = width > 0 ? "${width}us" : "----us"
+    state: Str = ok ? "ok" : "STALE"
+    value: Str = axis.isNull() ? "--" : signed(stick(width, axis.unwrapOr(NO_AXIS)))
+    "${name} ${us} ${state} stick ${value}"
+}
+
+showLine: (text: Str) Void {
+    print("\r${pad(text, LINE_WIDTH)}")
+}
+
+loadCal: () Maybe<Cal> {
+    text: Maybe<Str> = os.readText(CAL_FILE)
+    text.isNull() ? null : parseCal(text.unwrapOr(""))
+}
+
+portOf: () Str {
+    all: List<Str> = args()
+    all.size() > 2 ? all[2] : DEFAULT_PORT
+}
+
+openLink: (link: Link) Bool {
+    ok: Bool = link.open(portOf())
+    if !ok {
+        println("cannot open ${portOf()}: ${os.lastError()}")
+        println("check the port number in Device Manager (the Pico is a USB Serial Device) and pass it: rcmon watch COM5")
+    }
+    ok
+}
+
+watch: () Int32 {
+    link: Mutable<Link> { }
+    if !openLink(link) {
+        1
+    } else {
+        cal: Maybe<Cal> = loadCal()
+        if cal.isNull() {
+            println("NO CALIBRATION (${CAL_FILE} missing or unreadable): sticks show raw microseconds only. Run: rcmon measure")
+        } else {
+            println("calibration of ${cal.unwrapOr(noCal()).date} from ${CAL_FILE}")
+        }
+        drift1: Mutable<DriftWatch> { }
+        drift2: Mutable<DriftWatch> { }
+        lastData: Mutable<Int64> = time.monoNowMs()
+        lastShown: Mutable<Int64> = 0
+        while true {
+            r: Maybe<Reading> = link.poll(100)
+            now: Int64 = time.monoNowMs()
+            if r.isNull() {
+                if now - lastData > SILENCE_MS {
+                    showLine("NO DATA from ${portOf()} for ${(now - lastData) / 1000} s: unplugged, wrong port, or not running the rcread firmware")
+                }
+            } else {
+                lastData = now
+                if now - lastShown >= 50 {
+                    lastShown = now
+                    reading: Reading = r.unwrapOr(noReading())
+                    a1: Maybe<Axis> = cal.isNull() ? null : cal.unwrapOr(noCal()).ch1
+                    a2: Maybe<Axis> = cal.isNull() ? null : cal.unwrapOr(noCal()).ch2
+                    text: Mutable<Str> = "${channelText("ch1", reading.ch1, reading.ok1, a1)} | ${channelText("ch2", reading.ch2, reading.ok2, a2)}"
+                    if cal.isNull() {
+                        text = "${text} | NO CALIBRATION"
+                    } else {
+                        t1: Bool = drift1.feed(reading.ch1, reading.ok1, now, a1.unwrapOr(NO_AXIS))
+                        t2: Bool = drift2.feed(reading.ch2, reading.ok2, now, a2.unwrapOr(NO_AXIS))
+                        if t1 {
+                            text = "${text} | CH1 OFF CENTER by ${signed(reading.ch1 - a1.unwrapOr(NO_AXIS).center)}us: trim moved? run measure"
+                        }
+                        if t2 {
+                            text = "${text} | CH2 OFF CENTER by ${signed(reading.ch2 - a2.unwrapOr(NO_AXIS).center)}us: trim moved? run measure"
+                        }
+                    }
+                    showLine(text)
+                }
+            }
+        }
+        0
+    }
+}
+
+// Samples of the readings whose channel was ok, for one window.
+Window: Mutable<Any> {
+    pub ch1: Mutable<List<Int64>> { }
+    pub ch2: Mutable<List<Int64>> { }
+}
+
+// Reads for WINDOW_MS after a countdown and keeps the ok widths of both channels.
+record: (link: Link, instruction: Str) Window {
+    println("")
+    println(instruction)
+    for s: Int32 in 0..COUNTDOWN_S {
+        println("   starting in ${COUNTDOWN_S - s}")
+        endAt: Int64 = time.monoNowMs() + 1000
+        while time.monoNowMs() < endAt {
+            link.poll(50)
+        }
+    }
+    println("   RECORDING for ${WINDOW_MS / 1000} s: hold it")
+    win: Window { }
+    until: Int64 = time.monoNowMs() + WINDOW_MS
+    while time.monoNowMs() < until {
+        r: Maybe<Reading> = link.poll(50)
+        if !r.isNull() {
+            reading: Reading = r.unwrapOr(noReading())
+            if reading.ok1 {
+                win.ch1.add(reading.ch1)
+            }
+            if reading.ok2 {
+                win.ch2.add(reading.ch2)
+            }
+        }
+    }
+    win
+}
+
+// Whether a window has enough samples for the channel, saying so when it has not.
+enough: (name: Str, samples: List<Int64>) Bool {
+    good: Bool = samples.size() >= MIN_SAMPLES
+    if !good {
+        println("   ${name} gave ${samples.size()} good pulses (need ${MIN_SAMPLES}): is it wired, and the transmitter on?")
+    }
+    good
+}
+
+axisRow: (name: Str, a: Axis, lowName: Str, highName: Str) Str {
+    "${pad(name, 6)} ${pad("${a.center}", 8)} ${pad("${a.band}", 6)} ${pad("${a.lo} (${lowName})", 16)} ${pad("${a.hi} (${highName})", 16)} ${a.center - a.lo}/${a.hi - a.center}"
+}
+
+measure: () Int32 {
+    link: Mutable<Link> { }
+    if !openLink(link) {
+        1
+    } else {
+        println("Measuring. Follow each line; each step counts down ${COUNTDOWN_S} s, then records ${WINDOW_MS / 1000} s.")
+        rest: Window = record(link, "1. RELEASE both sticks and hands off the transmitter")
+        left: Window = record(link, "2. Steering (ch1): FULL LEFT and hold")
+        right: Window = record(link, "3. Steering (ch1): FULL RIGHT and hold")
+        throttle: Window = record(link, "4. Throttle (ch2): FULL THROTTLE and hold")
+        reverse: Window = record(link, "5. Throttle (ch2): FULL REVERSE and hold")
+        println("")
+        have: Bool = enough("ch1 at rest", rest.ch1) && enough("ch2 at rest", rest.ch2) && enough("ch1 left", left.ch1) && enough("ch1 right", right.ch1) && enough("ch2 throttle", throttle.ch2) && enough("ch2 reverse", reverse.ch2)
+        a1: Maybe<Axis> = have ? buildAxis(rest.ch1, left.ch1, right.ch1) : null
+        a2: Maybe<Axis> = have ? buildAxis(rest.ch2, throttle.ch2, reverse.ch2) : null
+        if !have {
+            println("NOT SAVED: a window had too few pulses.")
+            1
+        } else if a1.isNull() || a2.isNull() {
+            println("NOT SAVED: an axis is not usable (a stick did not reach both sides of center, or rest jitter swallowed an end). Redo the steps.")
+            1
+        } else {
+            axis1: Axis = a1.unwrapOr(NO_AXIS)
+            axis2: Axis = a2.unwrapOr(NO_AXIS)
+            date: Str = time.utcStamp(time.wallNowNs()).substring(0, 10)
+            saved: Bool = os.writeFileAtomic(CAL_FILE, calText(date, axis1, axis2).bytes())
+            println("channel center  band   low end          high end         travel low/high (us)")
+            leftIsLow: Bool = mean(left.ch1) < axis1.center
+            thrIsLow: Bool = mean(throttle.ch2) < axis2.center
+            println(axisRow("ch1", axis1, leftIsLow ? "left" : "right", leftIsLow ? "right" : "left"))
+            println(axisRow("ch2", axis2, thrIsLow ? "throttle" : "reverse", thrIsLow ? "reverse" : "throttle"))
+            println(saved ? "saved ${CAL_FILE} (${date})" : "COULD NOT SAVE ${CAL_FILE}: ${os.lastError()}")
+            saved ? 0 : 1
+        }
+    }
+}
+
+noCal: () Cal {
+    Cal { "", NO_AXIS, NO_AXIS }
+}
+
+noReading: () Reading {
+    Reading { 0, false, 0, false, 0 }
+}
+
+pub main: () Int32 {
+    all: List<Str> = args()
+    mode: Str = all.size() > 1 ? all[1] : "watch"
+    if mode == "watch" {
+        watch()
+    } else if mode == "measure" {
+        measure()
+    } else {
+        println("usage: rcmon watch [PORT] | rcmon measure [PORT]   (default port ${DEFAULT_PORT})")
+        2
+    }
+}

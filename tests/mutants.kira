@@ -71,7 +71,30 @@ MUTANTS: List<Mutant> = @listOf(
     Mutant { "rp2350fw/src/pio.kira", "pub length: UInt8", "pub length: UInt16", "drift", "pio_program_t.length is bound as 16 bits" },
     Mutant { "rp2350fw/src/pio.kira", "c = \"pio_version\"", "c = \"pio_versions\"", "drift", "pio_program_t.pio_version is renamed in the binding" },
     Mutant { "rp2350fw/src/pio.kira", "usedGpioRanges: UInt8", "usedGpioRanges: Int8", "drift", "pio_program_t.used_gpio_ranges is bound as signed" },
-    Mutant { "rp2350fw/src/pio.kira", "\"PIO_FIFO_JOIN_RX\", header", "\"PIO_FIFO_JOIN_RXX\", header", "drift", "PIO_FIFO_JOIN_RX is renamed in the binding" }
+    Mutant { "rp2350fw/src/pio.kira", "\"PIO_FIFO_JOIN_RX\", header", "\"PIO_FIFO_JOIN_RXX\", header", "drift", "PIO_FIFO_JOIN_RX is renamed in the binding" },
+    Mutant { "rp2350/src/rcpulse.kira", "w >= MIN_US && w <= MAX_US", "w > MIN_US && w <= MAX_US", "host", "800 us is rejected" },
+    Mutant { "rp2350/src/rcpulse.kira", "w >= MIN_US && w <= MAX_US", "w >= MIN_US && w < MAX_US", "host", "2200 us is rejected" },
+    Mutant { "rp2350/src/rcpulse.kira", "w >= MIN_US && w <= MAX_US", "w >= MIN_US", "host", "a pulse past 2200 us is accepted" },
+    Mutant { "rp2350/src/rcpulse.kira", "seen && nowUs - goodUs <= STALE_US", "seen && nowUs - goodUs < STALE_US", "host", "a channel is stale at exactly 100 ms" },
+    Mutant { "rp2350/src/rcpulse.kira", "seen && nowUs - goodUs <= STALE_US", "nowUs - goodUs <= STALE_US", "host", "a channel never pulsed is ok" },
+    Mutant { "rp2350/src/rcpulse.kira", "} else if high {", "} else {", "host", "a falling edge with no rise measures a pulse" },
+    Mutant { "rp2350/src/rcpulse.kira", "fa.unwrapOr(-1) <= 1", "fa.unwrapOr(-1) <= 2", "host", "a flag of 2 is read" },
+    Mutant { "rp2350/src/rcpulse.kira", "parts.size() == 6", "parts.size() >= 5", "host", "a short line is read" },
+    Mutant { "rp2350/src/rcpulse.kira", "} else if b != 13 {", "} else if b != 12 {", "host", "a carriage return is kept in a line" },
+    Mutant { "rp2350/src/rcpulse.kira", "buf.size() >= MAX_LINE", "buf.size() >= 1000", "host", "an overlong line is returned" },
+    Mutant { "rp2350/src/rcpulse.kira", "            over = false\n", "", "host", "one overlong line drops the next" },
+    Mutant { "rp2350/src/rccal.kira", "a.center - a.lo > a.band", "a.center - a.lo >= a.band", "host", "a low end inside the band is valid" },
+    Mutant { "rp2350/src/rccal.kira", "a.hi - a.center > a.band", "a.hi - a.center >= a.band", "host", "a high end inside the band is valid" },
+    Mutant { "rp2350/src/rccal.kira", "spreadUs + BAND_MARGIN_US", "spreadUs", "host", "the band has no margin over the spread" },
+    Mutant { "rp2350/src/rccal.kira", "(mag - a.band) * STICK_MAX / travel", "mag * STICK_MAX / travel", "host", "the stick ignores the dead band" },
+    Mutant { "rp2350/src/rccal.kira", "(d < 0 ? a.center - a.lo : a.hi - a.center)", "(d < 0 ? a.hi - a.center : a.center - a.lo)", "host", "each side scales by the other side's travel" },
+    Mutant { "rp2350/src/rccal.kira", "scaled > STICK_MAX ? STICK_MAX : scaled", "scaled > STICK_MAX ? scaled : scaled", "host", "the stick does not clamp" },
+    Mutant { "rp2350/src/rccal.kira", "if aLow != bLow {", "if aLow == bLow {", "host", "two ends on one side are accepted" },
+    Mutant { "rp2350/src/rccal.kira", "high.maxOrNull().unwrapOr(center)", "high.minOrNull().unwrapOr(center)", "host", "the high end is the smallest sample" },
+    Mutant { "rp2350/src/rccal.kira", "rows[0] == CAL_HEADER && ", "", "host", "another file version is read" },
+    Mutant { "rp2350/src/rccal.kira", "off <= a.band + TRIM_WINDOW_US", "off <= a.band + TRIM_WINDOW_US + 1000", "host", "a deliberate stick move counts as a moved trim" },
+    Mutant { "rp2350/src/rccal.kira", "nowMs - sinceMs >= DRIFT_MS", "nowMs - sinceMs > DRIFT_MS", "host", "the trim warning is a millisecond late" },
+    Mutant { "rp2350/src/rccal.kira", "inWindow: Bool = ok && off", "inWindow: Bool = off", "host", "a stale channel counts toward a moved trim" }
 )
 
 runProgram: (argv: List<Str>) Int32 {
@@ -85,7 +108,7 @@ runQuiet: (line: Str) Int32 {
 
 // Compiles the tests (and so the library's py) from tests/, then runs them.
 checkHost: () Str {
-    runQuiet("cd /d tests && ${KIRA} --target py") != 0 ? "not viable" : runQuiet("${PY} tests\\rp2350_test_kira.py") != 0 ? "killed" : "passes"
+    runQuiet("cd /d tests && ${KIRA} --target py") != 0 ? "not viable" : runQuiet("${PY} tests\\rp2350_test_kira.py") != 0 || runQuiet("${PY} tests\\rcpulse_test_kira.py") != 0 || runQuiet("${PY} tests\\rccal_test_kira.py") != 0 ? "killed" : "passes"
 }
 
 // Regenerates the firmware from the root, then builds pico2 against the SDK headers.

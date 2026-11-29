@@ -1,0 +1,140 @@
+kira.test as test
+rp2350.rcpulse.Channel as Channel
+rp2350.rcpulse.Reading as Reading
+rp2350.rcpulse.LineBuf as LineBuf
+rp2350.rcpulse.line as line
+rp2350.rcpulse.parse as parse
+
+// rcpulse_test: the RC receiver pulse rules (width from edges, limits, stale, stick, the line).
+
+// One pulse on a channel: high for widthUs starting at startUs.
+pulse: (c: Channel, startUs: Int64, widthUs: Int64) Void {
+    c.edge(true, startUs)
+    c.edge(false, startUs + widthUs)
+}
+
+aPulseIsTheTimeBetweenItsEdges: (t: Suite) Void {
+    c: Mutable<Channel> { }
+    t.check(!c.fresh(0), "a channel nobody pulsed is not ok")
+    t.check(c.widthUs() == 0, "and has no width")
+    pulse(c, 1000, 1500)
+    t.check(c.widthUs() == 1500, "a pulse high for 1500 us is 1500")
+    t.check(c.fresh(2500), "and the channel is ok")
+    pulse(c, 21000, 1234)
+    t.check(c.widthUs() == 1234, "the next pulse replaces it")
+}
+
+aFallingEdgeWithNoRiseIsIgnored: (t: Suite) Void {
+    c: Mutable<Channel> { }
+    c.edge(false, 1000)
+    t.check(!c.fresh(1000), "a falling edge alone makes no pulse")
+    c.edge(true, 6000)
+    c.edge(false, 7500)
+    c.edge(false, 7600)
+    t.check(c.widthUs() == 1500, "a second falling edge does not measure again")
+}
+
+aMissedFallUsesTheLatestRise: (t: Suite) Void {
+    c: Mutable<Channel> { }
+    c.edge(true, 1000)
+    c.edge(true, 21000)
+    c.edge(false, 22400)
+    t.check(c.widthUs() == 1400, "two rises in a row measure from the second")
+}
+
+widthsOutsideTheLimitsAreRejected: (t: Suite) Void {
+    c: Mutable<Channel> { }
+    pulse(c, 0, 799)
+    t.check(!c.fresh(1000), "799 us is too short")
+    pulse(c, 20000, 800)
+    t.check(c.fresh(21000) && c.widthUs() == 800, "800 us is the shortest allowed")
+    pulse(c, 40000, 2200)
+    t.check(c.fresh(43000) && c.widthUs() == 2200, "2200 us is the longest allowed")
+    pulse(c, 60000, 2201)
+    t.check(c.widthUs() == 2200, "2201 us is too long and leaves the last good width")
+    d: Mutable<Channel> { }
+    pulse(d, 0, 2201)
+    t.check(!d.fresh(3000), "a channel whose only pulse was bad is not ok")
+}
+
+aChannelGoesStaleAfter100Ms: (t: Suite) Void {
+    c: Mutable<Channel> { }
+    pulse(c, 0, 1500)
+    t.check(c.fresh(1500 + 100000), "100 ms after the pulse ended it is still ok")
+    t.check(!c.fresh(1500 + 100001), "a microsecond past 100 ms it is stale")
+    t.check(c.widthUs() == 1500, "a stale channel keeps its last width")
+    pulse(c, 200000, 1600)
+    t.check(c.fresh(201600), "a new good pulse makes it ok again")
+}
+
+aBadPulseDoesNotRefreshAStaleClock: (t: Suite) Void {
+    c: Mutable<Channel> { }
+    pulse(c, 0, 1500)
+    pulse(c, 50000, 3000)
+    pulse(c, 100000, 3000)
+    t.check(!c.fresh(1500 + 100001), "only good pulses keep the channel alive")
+}
+
+aLineBufSplitsBytesIntoLines: (t: Suite) Void {
+    b: Mutable<LineBuf> { }
+    got: Mutable<List<Str>> { }
+    for ch: UInt8 in "RC a\r\nB\n\nC".bytes() {
+        r: Maybe<Str> = b.feed(ch)
+        if !r.isNull() {
+            got.add(r.value)
+        }
+    }
+    t.check(got.size() == 3, "three newlines end three lines, the unfinished one waits")
+    t.checkStr(got[0], "RC a", "a carriage return is dropped")
+    t.checkStr(got[1], "B", "the next line")
+    t.checkStr(got[2], "", "an empty line comes back empty")
+    t.checkStr(b.feed(10).unwrapOr("none"), "C", "the waiting line ends at its newline")
+}
+
+aLineBufDropsAnOverlongLine: (t: Suite) Void {
+    b: Mutable<LineBuf> { }
+    for i: Int32 in 0..300 {
+        b.feed(65)
+    }
+    t.check(b.feed(10).isNull(), "a line past 200 bytes is dropped, not returned cut")
+    b.feed(66)
+    t.checkStr(b.feed(10).unwrapOr("none"), "B", "and the next line is whole")
+}
+
+theLineIsFixedText: (t: Suite) Void {
+    t.checkStr(line(1500, true, 1500, true, 123456), "RC ch1=1500 ok1=1 ch2=1500 ok2=1 t=123456", "both ok")
+    t.checkStr(line(0, false, 1623, true, 7), "RC ch1=0 ok1=0 ch2=1623 ok2=1 t=7", "one never seen")
+    t.checkStr(line(1100, false, 1900, false, 9000000000), "RC ch1=1100 ok1=0 ch2=1900 ok2=0 t=9000000000", "both stale, a long clock")
+}
+
+aLineParsesBackToItsFields: (t: Suite) Void {
+    r: Maybe<Reading> = parse("RC ch1=1488 ok1=1 ch2=1790 ok2=0 t=42")
+    t.check(!r.isNull(), "a good line parses")
+    if !r.isNull() {
+        t.check(r.value.ch1 == 1488 && r.value.ch2 == 1790, "the widths come back")
+        t.check(r.value.ok1 && !r.value.ok2, "the flags come back")
+        t.check(r.value.t == 42, "the clock comes back")
+    }
+    t.check(parse("RC ch1=1488 ok1=1 ch2=1790 ok2=0").isNull(), "a line missing its clock is refused")
+    t.check(parse("# tofbench 1").isNull(), "another program's line is refused")
+    t.check(parse("RC ch1=x ok1=1 ch2=1790 ok2=0 t=42").isNull(), "a width that is not a number is refused")
+    t.check(parse("RC ch1=1 ok1=2 ch2=1 ok2=0 t=1").isNull(), "a flag that is not 0 or 1 is refused")
+    t.check(parse("").isNull(), "an empty line is refused")
+    r2: Maybe<Reading> = parse(line(1234, true, 0, false, 5).trim())
+    t.check(!r2.isNull() && r2.value.ch1 == 1234 && !r2.value.ok2, "a made line round trips")
+}
+
+pub main: () Int32 {
+    t: Suite { title = "rcpulse_test - RC receiver pulses (edges, limits, stale, line)" }
+    aPulseIsTheTimeBetweenItsEdges(t)
+    aFallingEdgeWithNoRiseIsIgnored(t)
+    aMissedFallUsesTheLatestRise(t)
+    widthsOutsideTheLimitsAreRejected(t)
+    aChannelGoesStaleAfter100Ms(t)
+    aBadPulseDoesNotRefreshAStaleClock(t)
+    aLineBufSplitsBytesIntoLines(t)
+    aLineBufDropsAnOverlongLine(t)
+    theLineIsFixedText(t)
+    aLineParsesBackToItsFields(t)
+    t.finish()
+}

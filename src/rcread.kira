@@ -1,0 +1,61 @@
+// The RC reader: times the high pulse of two receiver channels with a pin interrupt on both edges and prints one line of
+// raw widths about 50 times a second over USB serial. It only reports microseconds; what they mean (center, ends, trims)
+// is measured on the host.
+
+rp2350.rcpulse.Channel as Channel
+rp2350.rcpulse.line as line
+rp2350.timing.Ticker as Ticker
+rp2350.fw.clock as clock
+rp2350.fw.gpio as gpio
+rp2350.fw.usb as usb
+rp2350.fw.edges as edges
+
+// CH1 (steering) and CH2 (throttle and reverse) on the receiver, wired to these GPIOs.
+CH1_PIN: Int32 = 15
+CH2_PIN: Int32 = 14
+REPORT_US: Int64 = 20000
+
+ch1: Mutable<Channel> { }
+ch2: Mutable<Channel> { }
+ticker: Mutable<Ticker> { REPORT_US }
+
+// Interrupt handlers: they only record the edge.
+onCh1: () Void {
+    ch1.edge(gpio.get(CH1_PIN), clock.micros())
+}
+
+onCh2: () Void {
+    ch2.edge(gpio.get(CH2_PIN), clock.micros())
+}
+
+// The channel's last good clock and width. The 64-bit clock is two reads on this chip, so a pulse landing between
+// them is caught by reading the clock again and retrying.
+Snap: Any {
+    pub goodUs: Int64
+    pub widthUs: Int64
+}
+
+snapshot: (c: Channel) Snap {
+    before: Int64 = c.lastGoodUs()
+    w: Int64 = c.widthUs()
+    after: Int64 = c.lastGoodUs()
+    before == after ? Snap { after, w } : Snap { c.lastGoodUs(), c.widthUs() }
+}
+
+pub setup: () Void {
+    usb.begin(115200)
+    gpio.mode(CH1_PIN, gpio.MODE_INPUT_PULLDOWN)
+    gpio.mode(CH2_PIN, gpio.MODE_INPUT_PULLDOWN)
+    edges.attach(CH1_PIN, onCh1, edges.MODE_CHANGE)
+    edges.attach(CH2_PIN, onCh2, edges.MODE_CHANGE)
+}
+
+pub loop: () Void {
+    now: Int64 = clock.micros()
+    if ticker.due(now) {
+        a: Snap = snapshot(ch1)
+        b: Snap = snapshot(ch2)
+        usb.writeAll("${line(a.widthUs, ch1.fresh(now), b.widthUs, ch2.fresh(now), now)}\n".bytes())
+    }
+    clock.sleepMs(1)
+}
