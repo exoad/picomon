@@ -11,8 +11,8 @@ rp2350.fw.usb as usb
 rp2350.fw.edges as edges
 
 // CH1 (steering) and CH2 (throttle and reverse) on the receiver, wired to these GPIOs.
-CH1_PIN: Int32 = 15
-CH2_PIN: Int32 = 14
+CH1_PIN: Int32 = 13
+CH2_PIN: Int32 = 15
 REPORT_US: Int64 = 20000
 
 ch1: Mutable<Channel> { }
