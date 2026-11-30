@@ -13,9 +13,14 @@ kira.os.Serial as Serial
 kira.os.TcpListener as TcpListener
 kira.os.TcpStream as TcpStream
 kira.os.POLL_READ as POLL_READ
+kira.os.POLL_WRITE as POLL_WRITE
+rp2350.rcserve.HEARTBEAT as HEARTBEAT
+rp2350.rcserve.Meter as Meter
 rp2350.rcserve.RETRY as RETRY
 rp2350.rcserve.event as event
 rp2350.rcserve.headComplete as headComplete
+rp2350.rcserve.headExpired as headExpired
+rp2350.rcserve.heartbeatDue as heartbeatDue
 rp2350.rcserve.isStream as isStream
 rp2350.rcserve.reply as reply
 rp2350.rcpulse.LineBuf as LineBuf
@@ -248,8 +253,9 @@ measure: () Int32 {
 // The relay: the stream of the newest readings for a browser on this laptop (the console cannot open a serial port
 // from a plain http page). Listens on loopback only.
 DEFAULT_RELAY_PORT: Int32 = 8095
-REOPEN_MS: Int64 = 1000
-HEAD_WAIT_MS: Int64 = 300
+REOPEN_MS: Int64 = 100
+SERIAL_WAIT_MS: Int64 = 5
+STATS_MS: Int64 = 10000
 MAX_HEAD: Size = 4000
 
 relayPortOf: () Int32 {
@@ -263,36 +269,19 @@ relayComOf: () Str {
     all.size() > 3 ? all[3] : DEFAULT_PORT
 }
 
-// The request a new connection sends, read within HEAD_WAIT_MS; "" when none came.
-readHead: (c: TcpStream) Str {
-    head: Mutable<List<UInt8>> { }
-    raw: Mutable<List<UInt8>> = @listOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-    until: Int64 = time.monoNowMs() + HEAD_WAIT_MS
-    done: Mutable<Bool> = false
-    while !done && time.monoNowMs() < until && head.size() < MAX_HEAD {
-        p: Mutable<Poller> { }
-        p.add(c.handle(), POLL_READ)
-        if p.wait(until - time.monoNowMs()).size() > 0 {
-            n: Int64 = c.read(raw.from(0))
-            if n <= 0 {
-                done = true
-            } else {
-                for i: Size in 0..(n as Size) {
-                    head.add(raw[i])
-                }
-                done = headComplete(Str.of(head.view()))
-            }
-        }
-    }
-    Str.of(head.view())
+// Whether the handle is ready for the events right now, without waiting.
+readyNow: (handle: Int64, events: Int32) Bool {
+    p: Mutable<Poller> { }
+    p.add(handle, events)
+    p.wait(0).size() > 0
 }
 
-// Sends the reading to every stream, keeping the ones that took it.
-broadcast: (clients: List<TcpStream>, text: Str) Void {
-    bytes: List<UInt8> = event(text).bytes()
+// Sends the bytes to every stream, keeping the ones that took them. A stream whose peer is gone, or whose buffer is full
+// (a stalled tab), is dropped here so one slow reader can never hold up the Pico's readings.
+broadcast: (clients: List<TcpStream>, bytes: View<UInt8>) Void {
     alive: Mutable<List<TcpStream>> { }
     for c: TcpStream in clients {
-        if c.write(bytes.view()) >= 0 {
+        if readyNow(c.handle(), POLL_WRITE) && c.write(bytes) >= 0 {
             alive.add(c)
         } else {
             c.close()
@@ -305,9 +294,27 @@ broadcast: (clients: List<TcpStream>, text: Str) Void {
     }
 }
 
-// Answers a new connection: the stream joins the list, anything else gets its one answer and closes.
-answer: (c: TcpStream, clients: List<TcpStream>) Void {
-    head: Str = readHead(c)
+// Reads what a pending connection has sent so far, without waiting; its request so far, or null when the peer closed.
+readMore: (c: TcpStream, soFar: Str) Maybe<Str> {
+    result: Mutable<Maybe<Str>> = soFar
+    if readyNow(c.handle(), POLL_READ) {
+        raw: Mutable<List<UInt8>> = @listOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        n: Int64 = c.read(raw.from(0))
+        if n <= 0 {
+            result = null
+        } else {
+            chunk: Mutable<List<UInt8>> { }
+            for i: Size in 0..(n as Size) {
+                chunk.add(raw[i])
+            }
+            result = "${soFar}${Str.of(chunk.view())}"
+        }
+    }
+    result
+}
+
+// Answers a connection whose request is complete: the stream joins the list, anything else gets its one answer and closes.
+answer: (c: TcpStream, head: Str, clients: List<TcpStream>) Void {
     c.write(reply(head).bytes().view())
     if isStream(head) {
         c.write(RETRY.bytes().view())
@@ -315,6 +322,40 @@ answer: (c: TcpStream, clients: List<TcpStream>) Void {
         println("stream opened (${clients.size()} watching)")
     } else {
         c.close()
+    }
+}
+
+// Moves every pending connection along one step: complete ones are answered, dead or overdue ones closed, the rest kept.
+// Nothing here waits, so a browser's idle spare socket costs the readings nothing.
+servePending: (pending: List<TcpStream>, heads: List<Str>, since: List<Int64>, clients: List<TcpStream>, now: Int64) Void {
+    keepC: Mutable<List<TcpStream>> { }
+    keepH: Mutable<List<Str>> { }
+    keepS: Mutable<List<Int64>> { }
+    for i: Size in 0..pending.size() {
+        c: TcpStream = pending[i]
+        more: Maybe<Str> = readMore(c, heads[i])
+        if more.isNull() {
+            c.close()
+        } else {
+            text: Str = more.unwrapOr("")
+            if headComplete(text) {
+                answer(c, text, clients)
+            } else if headExpired(now, since[i]) || text.length() >= MAX_HEAD {
+                c.close()
+            } else {
+                keepC.add(c)
+                keepH.add(text)
+                keepS.add(since[i])
+            }
+        }
+    }
+    pending.clear()
+    heads.clear()
+    since.clear()
+    for i: Size in 0..keepC.size() {
+        pending.add(keepC[i])
+        heads.add(keepH[i])
+        since.add(keepS[i])
     }
 }
 
@@ -327,12 +368,19 @@ serve: () Int32 {
         println("rcmon relay: http://127.0.0.1:${relayPortOf()}/rc from ${relayComOf()} (this laptop only). Ctrl+C stops it.")
         port: Mutable<Serial> { }
         clients: Mutable<List<TcpStream>> { }
+        pending: Mutable<List<TcpStream>> { }
+        heads: Mutable<List<Str>> { }
+        since: Mutable<List<Int64>> { }
         lines: Mutable<LineBuf> { }
+        meter: Mutable<Meter> { }
         raw: Mutable<List<UInt8>> = @listOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         connected: Mutable<Bool> = false
         nextTry: Mutable<Int64> = 0
+        reopens: Mutable<Int64> = 0
+        lastWrite: Mutable<Int64> = time.monoNowMs()
+        statsAt: Mutable<Int64> = time.monoNowMs() + STATS_MS
         while true {
-            now: Int64 = time.monoNowMs()
+            now: Mutable<Int64> = time.monoNowMs()
             if !connected {
                 if now >= nextTry {
                     nextTry = now + REOPEN_MS
@@ -341,27 +389,49 @@ serve: () Int32 {
                         println("${relayComOf()} open")
                     }
                 } else {
-                    time.sleepMs(20)
+                    time.sleepMs(SERIAL_WAIT_MS)
                 }
             }
             if connected {
-                n: Int64 = port.read(raw.from(0), 20)
+                n: Int64 = port.read(raw.from(0), SERIAL_WAIT_MS)
                 if n < 0 {
-                    println("${relayComOf()} lost: ${os.lastError()}; trying again")
+                    println("${relayComOf()} lost: ${os.lastError()}; reopening")
                     port.close()
                     connected = false
+                    nextTry = 0
+                    reopens = reopens + 1
                 } else {
+                    now = time.monoNowMs()
                     for i: Size in 0..(n as Size) {
                         text: Maybe<Str> = lines.feed(raw[i])
                         if !text.isNull() && !parse(text.unwrapOr("")).isNull() {
-                            broadcast(clients, text.unwrapOr(""))
+                            meter.feed(now)
+                            broadcast(clients, event(text.unwrapOr("")).bytes().view())
+                            lastWrite = now
                         }
                     }
                 }
             }
-            c: Maybe<TcpStream> = listener.accept()
-            if !c.isNull() {
-                answer(c.unwrapOr(TcpStream { }), clients)
+            for k: Int32 in 0..4 {
+                c: Maybe<TcpStream> = listener.accept()
+                if !c.isNull() {
+                    pending.add(c.unwrapOr(TcpStream { }))
+                    heads.add("")
+                    since.add(now)
+                }
+            }
+            if pending.size() > 0 {
+                servePending(pending, heads, since, clients, now)
+            }
+            if heartbeatDue(now, lastWrite) {
+                broadcast(clients, HEARTBEAT.bytes().view())
+                lastWrite = now
+            }
+            if now >= statsAt {
+                println(meter.report(STATS_MS, reopens))
+                meter.reset()
+                reopens = 0
+                statsAt = now + STATS_MS
             }
         }
         0

@@ -15,6 +15,72 @@ pub event: (line: Str) Str {
     "data: ${line.trim()}\n\n"
 }
 
+// A comment line sent whenever the stream has been quiet for HEARTBEAT_MS: an EventSource ignores it, so no reading is
+// invented, but a dead connection fails its write at once and a proxy or the browser never sees an idle stream.
+pub HEARTBEAT: Str = ": hb\n\n"
+pub HEARTBEAT_MS: Int64 = 250
+
+pub heartbeatDue: (nowMs: Int64, lastWriteMs: Int64) Bool {
+    nowMs - lastWriteMs >= HEARTBEAT_MS
+}
+
+// A connection that has not finished its request this long after it opened is dropped (a browser's spare socket).
+pub HEAD_WAIT_MS: Int64 = 3000
+
+pub headExpired: (nowMs: Int64, sinceMs: Int64) Bool {
+    nowMs - sinceMs >= HEAD_WAIT_MS
+}
+
+// A gap between readings counts when it is longer than this (the Pico sends one every 20 ms).
+pub GAP_MS: Int64 = 100
+
+// Readings, gaps and the longest gap since the last reset, for the relay's log line.
+pub Meter: Mutable<Any> {
+    n: Mutable<Int64> = 0
+    lastMs: Mutable<Int64> = 0
+    seen: Mutable<Bool> = false
+    gapCount: Mutable<Int64> = 0
+    longest: Mutable<Int64> = 0
+
+    pub @_mutates feed: (nowMs: Int64) Void {
+        if seen {
+            gap: Int64 = nowMs - lastMs
+            if gap > GAP_MS {
+                gapCount = gapCount + 1
+            }
+            if gap > longest {
+                longest = gap
+            }
+        }
+        n = n + 1
+        lastMs = nowMs
+        seen = true
+    }
+
+    // Clears the counts but remembers the last reading, so a gap that straddles two windows is still counted.
+    pub @_mutates reset: () Void {
+        n = 0
+        gapCount = 0
+        longest = 0
+    }
+
+    pub count: () Int64 {
+        n
+    }
+
+    pub gaps: () Int64 {
+        gapCount
+    }
+
+    pub maxGapMs: () Int64 {
+        longest
+    }
+
+    pub report: (windowMs: Int64, reopens: Int64) Str {
+        "readings ${n} in ${windowMs / 1000} s, gaps over ${GAP_MS} ms ${gapCount}, longest gap ${longest} ms, port reopens ${reopens}"
+    }
+}
+
 // Whether the request has arrived through its blank line.
 pub headComplete: (text: Str) Bool {
     text.contains(HEAD_END)

@@ -18,6 +18,8 @@ REPORT_US: Int64 = 20000
 ch1: Mutable<Channel> { }
 ch2: Mutable<Channel> { }
 ticker: Mutable<Ticker> { REPORT_US }
+// Once a second a DBG line says what each pin saw (edges, rejected widths); a host ignores it, it is not a reading.
+diagTicker: Mutable<Ticker> { 1000000 }
 
 // Interrupt handlers: they only record the edge.
 onCh1: () Void {
@@ -56,6 +58,9 @@ pub loop: () Void {
         a: Snap = snapshot(ch1)
         b: Snap = snapshot(ch2)
         usb.writeAll("${line(a.widthUs, ch1.fresh(now), b.widthUs, ch2.fresh(now), now)}\n".bytes())
+    }
+    if diagTicker.due(now) {
+        usb.writeAll("DBG ch1 ${ch1.diag()} ch2 ${ch2.diag()}\n".bytes())
     }
     clock.sleepMs(1)
 }

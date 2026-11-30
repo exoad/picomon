@@ -1,5 +1,10 @@
 kira.test as test
+rp2350.rcserve.HEARTBEAT as HEARTBEAT
+rp2350.rcserve.HEARTBEAT_MS as HEARTBEAT_MS
+rp2350.rcserve.Meter as Meter
 rp2350.rcserve.event as event
+rp2350.rcserve.headExpired as headExpired
+rp2350.rcserve.heartbeatDue as heartbeatDue
 rp2350.rcserve.headComplete as headComplete
 rp2350.rcserve.isStream as isStream
 rp2350.rcserve.reply as reply
@@ -49,6 +54,41 @@ anythingElseIsA404: (t: Suite) Void {
     t.check(reply("garbage").startsWith("HTTP/1.1 404 Not Found\r\n"), "garbage is a 404")
 }
 
+aHeartbeatIsACommentTheStreamIgnores: (t: Suite) Void {
+    t.checkStr(HEARTBEAT, ": hb\n\n", "a comment line: a browser's EventSource ignores it but the connection stays busy")
+    t.check(HEARTBEAT_MS == 250, "sent every 250 ms")
+    t.check(!heartbeatDue(1000, 1000), "just written to is not due")
+    t.check(!heartbeatDue(1249, 1000), "249 ms of quiet is not due")
+    t.check(heartbeatDue(1250, 1000), "250 ms of quiet is due")
+    t.check(heartbeatDue(5000, 1000), "a long quiet is due")
+}
+
+aHeadThatNeverArrivesExpires: (t: Suite) Void {
+    t.check(!headExpired(1000, 1000), "a new connection is waited for")
+    t.check(!headExpired(3999, 1000), "for a few seconds without blocking anything")
+    t.check(headExpired(4000, 1000), "then it is dropped")
+}
+
+theMeterCountsReadingsAndRealGaps: (t: Suite) Void {
+    m: Mutable<Meter> { }
+    m.feed(0)
+    m.feed(20)
+    m.feed(40)
+    m.feed(60)
+    t.check(m.gaps() == 0, "20 ms apart is no gap")
+    m.feed(200)
+    t.check(m.gaps() == 1, "140 ms is a gap over 100 ms")
+    t.check(m.maxGapMs() == 140, "the longest is remembered")
+    m.feed(300)
+    t.check(m.gaps() == 1, "exactly 100 ms is not over it")
+    t.check(m.count() == 6, "every reading is counted")
+    t.checkStr(m.report(1000, 2), "readings 6 in 1 s, gaps over 100 ms 1, longest gap 140 ms, port reopens 2", "the report says it in words")
+    m.reset()
+    t.check(m.count() == 0 && m.gaps() == 0 && m.maxGapMs() == 0, "reset clears it")
+    m.feed(5000)
+    t.check(m.gaps() == 1 && m.maxGapMs() == 4700, "a gap across a reset is still counted")
+}
+
 pub main: () Int32 {
     t: Suite { title = "rcserve_test - the laptop relay's answers (stream, preflight, 404)" }
     anEventIsOneDataLine(t)
@@ -56,5 +96,8 @@ pub main: () Int32 {
     theStreamAnswersGetRc(t)
     thePreflightIsAnsweredWithTheSameHeaders(t)
     anythingElseIsA404(t)
+    aHeartbeatIsACommentTheStreamIgnores(t)
+    aHeadThatNeverArrivesExpires(t)
+    theMeterCountsReadingsAndRealGaps(t)
     t.finish()
 }

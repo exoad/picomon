@@ -124,6 +124,21 @@ aLineParsesBackToItsFields: (t: Suite) Void {
     t.check(!r2.isNull() && r2.value.ch1 == 1234 && !r2.value.ok2, "a made line round trips")
 }
 
+theChannelCountsWhatItSawAndRejected: (t: Suite) Void {
+    c: Mutable<Channel> { }
+    t.check(c.edges() == 0 && c.rejects() == 0 && c.lastBadUs() == 0, "a new channel has seen nothing")
+    pulse(c, 0, 1500)
+    t.check(c.edges() == 2 && c.rejects() == 0, "a good pulse is two edges and no reject")
+    pulse(c, 20000, 700)
+    t.check(c.rejects() == 1 && c.lastBadUs() == 700, "a short pulse is counted and its width kept")
+    pulse(c, 40000, 2500)
+    t.check(c.rejects() == 2 && c.lastBadUs() == 2500, "a long one too")
+    t.check(c.widthUs() == 1500, "the last good width is untouched")
+    c.edge(false, 50000)
+    t.check(c.edges() == 7 && c.rejects() == 2, "an unpaired falling edge counts as an edge, not a reject")
+    t.checkStr(c.diag(), "e=7 rej=2 bad=2500", "the diagnostic text")
+}
+
 pub main: () Int32 {
     t: Suite { title = "rcpulse_test - RC receiver pulses (edges, limits, stale, line)" }
     aPulseIsTheTimeBetweenItsEdges(t)
@@ -136,5 +151,6 @@ pub main: () Int32 {
     aLineBufDropsAnOverlongLine(t)
     theLineIsFixedText(t)
     aLineParsesBackToItsFields(t)
+    theChannelCountsWhatItSawAndRejected(t)
     t.finish()
 }

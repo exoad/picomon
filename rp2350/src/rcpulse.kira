@@ -17,8 +17,12 @@ pub Channel: Mutable<Any> {
     width: Mutable<Int64> = 0
     goodUs: Mutable<Int64> = 0
     seen: Mutable<Bool> = false
+    edgeCount: Mutable<Int64> = 0
+    rejectCount: Mutable<Int64> = 0
+    badUs: Mutable<Int64> = 0
 
     pub @_mutates edge: (level: Bool, nowUs: Int64) Void {
+        edgeCount = edgeCount + 1
         if level {
             riseUs = nowUs
             high = true
@@ -29,8 +33,28 @@ pub Channel: Mutable<Any> {
                 width = w
                 goodUs = nowUs
                 seen = true
+            } else {
+                rejectCount = rejectCount + 1
+                badUs = w
             }
         }
+    }
+
+    // Edges seen, pulses rejected for their width, and the width of the last rejected one: what a silent channel saw.
+    pub edges: () Int64 {
+        edgeCount
+    }
+
+    pub rejects: () Int64 {
+        rejectCount
+    }
+
+    pub lastBadUs: () Int64 {
+        badUs
+    }
+
+    pub diag: () Str {
+        "e=${edgeCount} rej=${rejectCount} bad=${badUs}"
     }
 
     // The last good width, 0 before the first.
