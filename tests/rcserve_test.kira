@@ -1,0 +1,60 @@
+kira.test as test
+rp2350.rcserve.event as event
+rp2350.rcserve.headComplete as headComplete
+rp2350.rcserve.isStream as isStream
+rp2350.rcserve.reply as reply
+
+// rcserve_test: what the laptop relay answers a browser (the event stream, the preflight, anything else).
+
+GET_RC: Str = "GET /rc HTTP/1.1\r\nHost: 127.0.0.1:8095\r\nAccept: text/event-stream\r\n\r\n"
+PREFLIGHT: Str = "OPTIONS /rc HTTP/1.1\r\nHost: 127.0.0.1:8095\r\nOrigin: http://bibobox:8030\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Private-Network: true\r\n\r\n"
+
+anEventIsOneDataLine: (t: Suite) Void {
+    t.checkStr(event("RC ch1=1443 ok1=1 ch2=1459 ok2=1 t=17016434\r"), "data: RC ch1=1443 ok1=1 ch2=1459 ok2=1 t=17016434\n\n", "a line becomes one data event, its carriage return gone")
+}
+
+aHeadEndsAtABlankLine: (t: Suite) Void {
+    t.check(headComplete(GET_RC), "a request with its blank line is complete")
+    t.check(!headComplete("GET /rc HTTP/1.1\r\nHost: x\r\n"), "one still arriving is not")
+    t.check(!headComplete(""), "nothing is not")
+}
+
+theStreamAnswersGetRc: (t: Suite) Void {
+    r: Str = reply(GET_RC)
+    t.check(isStream(GET_RC), "GET /rc is the stream")
+    t.check(r.startsWith("HTTP/1.1 200 OK\r\n"), "it is a 200")
+    t.check(r.contains("Content-Type: text/event-stream\r\n"), "as an event stream")
+    t.check(r.contains("Access-Control-Allow-Origin: *\r\n"), "open to any origin")
+    t.check(r.contains("Access-Control-Allow-Private-Network: true\r\n"), "and to a private network request")
+    t.check(r.endsWith("\r\n\r\n"), "the head ends with a blank line")
+    t.check(!r.contains("Content-Length"), "an endless body has no length")
+}
+
+thePreflightIsAnsweredWithTheSameHeaders: (t: Suite) Void {
+    r: Str = reply(PREFLIGHT)
+    t.check(!isStream(PREFLIGHT), "a preflight is not the stream")
+    t.check(r.startsWith("HTTP/1.1 204 No Content\r\n"), "it is a 204")
+    t.check(r.contains("Access-Control-Allow-Origin: *\r\n"), "with the open origin")
+    t.check(r.contains("Access-Control-Allow-Private-Network: true\r\n"), "and the private network grant")
+    t.check(r.contains("Access-Control-Allow-Methods: GET, OPTIONS\r\n"), "and the methods")
+    t.check(r.contains("Content-Length: 0\r\n"), "an empty body")
+}
+
+anythingElseIsA404: (t: Suite) Void {
+    r: Str = reply("GET /other HTTP/1.1\r\nHost: x\r\n\r\n")
+    t.check(r.startsWith("HTTP/1.1 404 Not Found\r\n"), "another path is a 404")
+    t.check(r.contains("Access-Control-Allow-Origin: *\r\n"), "which a page may still read")
+    t.check(!isStream("POST /rc HTTP/1.1\r\n\r\n"), "a POST is not the stream")
+    t.check(reply("POST /rc HTTP/1.1\r\n\r\n").startsWith("HTTP/1.1 404 Not Found\r\n"), "and is a 404")
+    t.check(reply("garbage").startsWith("HTTP/1.1 404 Not Found\r\n"), "garbage is a 404")
+}
+
+pub main: () Int32 {
+    t: Suite { title = "rcserve_test - the laptop relay's answers (stream, preflight, 404)" }
+    anEventIsOneDataLine(t)
+    aHeadEndsAtABlankLine(t)
+    theStreamAnswersGetRc(t)
+    thePreflightIsAnsweredWithTheSameHeaders(t)
+    anythingElseIsA404(t)
+    t.finish()
+}

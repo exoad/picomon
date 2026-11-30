@@ -1,0 +1,39 @@
+// What the laptop relay says to a browser that asks for the transmitter's readings: an endless event stream on GET /rc,
+// an empty answer to the preflight a page's cross-origin request starts with, and a 404 for anything else. Pure text.
+
+HEAD_END: Str = "\r\n\r\n"
+
+// Sent on every answer, so a page served from another address may read the stream (Chrome also asks for the private
+// network grant when a page from a LAN or tailnet address reaches loopback).
+CORS: Str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\n"
+
+// The first event of a stream: how soon the browser retries after a drop.
+pub RETRY: Str = "retry: 500\n\n"
+
+// One reading line as a server-sent event.
+pub event: (line: Str) Str {
+    "data: ${line.trim()}\n\n"
+}
+
+// Whether the request has arrived through its blank line.
+pub headComplete: (text: Str) Bool {
+    text.contains(HEAD_END)
+}
+
+// The request line: the method, the target and the version.
+requestLine: (head: Str) Str {
+    parts: List<Str> = head.split("\r\n")
+    parts.size() > 0 ? parts[0] : ""
+}
+
+// Whether the request is GET /rc.
+pub isStream: (head: Str) Bool {
+    requestLine(head).startsWith("GET /rc ")
+}
+
+// The whole answer head to a request, ending in the blank line. For the stream the events follow it on the same connection.
+pub reply: (head: Str) Str {
+    isStream(head) ? "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n${CORS}Connection: close\r\n\r\n"
+        : requestLine(head).startsWith("OPTIONS ") ? "HTTP/1.1 204 No Content\r\n${CORS}Access-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        : "HTTP/1.1 404 Not Found\r\n${CORS}Content-Length: 0\r\nConnection: close\r\n\r\n"
+}

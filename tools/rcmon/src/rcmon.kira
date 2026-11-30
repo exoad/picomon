@@ -2,11 +2,22 @@
 //   rcmon watch   [PORT]   a live one-line readout (the default): raw microseconds, the stick through the saved
 //                          calibration, ok or stale, and a warning when a trim looks moved
 //   rcmon measure [PORT]   records the resting center and jitter and each stick's two ends, saves rc-cal.txt, prints a table
+//   rcmon serve [PORT] [COMx]   a relay for the bibo console: the newest readings as server-sent events on http://127.0.0.1:8095/rc (loopback only)
 // Nothing about a transmitter is assumed: its trims and end points move the center and the ends, so the numbers come from
 // measuring. The calibration file lives in the folder rcmon runs from.
 
 kira.os as os
 kira.time as time
+kira.os.Poller as Poller
+kira.os.Serial as Serial
+kira.os.TcpListener as TcpListener
+kira.os.TcpStream as TcpStream
+kira.os.POLL_READ as POLL_READ
+rp2350.rcserve.RETRY as RETRY
+rp2350.rcserve.event as event
+rp2350.rcserve.headComplete as headComplete
+rp2350.rcserve.isStream as isStream
+rp2350.rcserve.reply as reply
 rp2350.rcpulse.LineBuf as LineBuf
 rp2350.rcpulse.Reading as Reading
 rp2350.rcpulse.parse as parse
@@ -234,6 +245,129 @@ measure: () Int32 {
     }
 }
 
+// The relay: the stream of the newest readings for a browser on this laptop (the console cannot open a serial port
+// from a plain http page). Listens on loopback only.
+DEFAULT_RELAY_PORT: Int32 = 8095
+REOPEN_MS: Int64 = 1000
+HEAD_WAIT_MS: Int64 = 300
+MAX_HEAD: Size = 4000
+
+relayPortOf: () Int32 {
+    all: List<Str> = args()
+    n: Maybe<Int64> = all.size() > 2 ? all[2].toInt64() : null
+    n.isNull() ? DEFAULT_RELAY_PORT : n.unwrapOr(0) as Int32
+}
+
+relayComOf: () Str {
+    all: List<Str> = args()
+    all.size() > 3 ? all[3] : DEFAULT_PORT
+}
+
+// The request a new connection sends, read within HEAD_WAIT_MS; "" when none came.
+readHead: (c: TcpStream) Str {
+    head: Mutable<List<UInt8>> { }
+    raw: Mutable<List<UInt8>> = @listOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    until: Int64 = time.monoNowMs() + HEAD_WAIT_MS
+    done: Mutable<Bool> = false
+    while !done && time.monoNowMs() < until && head.size() < MAX_HEAD {
+        p: Mutable<Poller> { }
+        p.add(c.handle(), POLL_READ)
+        if p.wait(until - time.monoNowMs()).size() > 0 {
+            n: Int64 = c.read(raw.from(0))
+            if n <= 0 {
+                done = true
+            } else {
+                for i: Size in 0..(n as Size) {
+                    head.add(raw[i])
+                }
+                done = headComplete(Str.of(head.view()))
+            }
+        }
+    }
+    Str.of(head.view())
+}
+
+// Sends the reading to every stream, keeping the ones that took it.
+broadcast: (clients: List<TcpStream>, text: Str) Void {
+    bytes: List<UInt8> = event(text).bytes()
+    alive: Mutable<List<TcpStream>> { }
+    for c: TcpStream in clients {
+        if c.write(bytes.view()) >= 0 {
+            alive.add(c)
+        } else {
+            c.close()
+            println("stream closed (${clients.size() - 1} left)")
+        }
+    }
+    clients.clear()
+    for c: TcpStream in alive {
+        clients.add(c)
+    }
+}
+
+// Answers a new connection: the stream joins the list, anything else gets its one answer and closes.
+answer: (c: TcpStream, clients: List<TcpStream>) Void {
+    head: Str = readHead(c)
+    c.write(reply(head).bytes().view())
+    if isStream(head) {
+        c.write(RETRY.bytes().view())
+        clients.add(c)
+        println("stream opened (${clients.size()} watching)")
+    } else {
+        c.close()
+    }
+}
+
+serve: () Int32 {
+    listener: Mutable<TcpListener> { }
+    if !listener.listenOn("127.0.0.1", relayPortOf()) {
+        println("cannot listen on 127.0.0.1:${relayPortOf()}: ${os.lastError()} (is another rcmon serve running?)")
+        1
+    } else {
+        println("rcmon relay: http://127.0.0.1:${relayPortOf()}/rc from ${relayComOf()} (this laptop only). Ctrl+C stops it.")
+        port: Mutable<Serial> { }
+        clients: Mutable<List<TcpStream>> { }
+        lines: Mutable<LineBuf> { }
+        raw: Mutable<List<UInt8>> = @listOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        connected: Mutable<Bool> = false
+        nextTry: Mutable<Int64> = 0
+        while true {
+            now: Int64 = time.monoNowMs()
+            if !connected {
+                if now >= nextTry {
+                    nextTry = now + REOPEN_MS
+                    connected = port.open(relayComOf(), BAUD)
+                    if connected {
+                        println("${relayComOf()} open")
+                    }
+                } else {
+                    time.sleepMs(20)
+                }
+            }
+            if connected {
+                n: Int64 = port.read(raw.from(0), 20)
+                if n < 0 {
+                    println("${relayComOf()} lost: ${os.lastError()}; trying again")
+                    port.close()
+                    connected = false
+                } else {
+                    for i: Size in 0..(n as Size) {
+                        text: Maybe<Str> = lines.feed(raw[i])
+                        if !text.isNull() && !parse(text.unwrapOr("")).isNull() {
+                            broadcast(clients, text.unwrapOr(""))
+                        }
+                    }
+                }
+            }
+            c: Maybe<TcpStream> = listener.accept()
+            if !c.isNull() {
+                answer(c.unwrapOr(TcpStream { }), clients)
+            }
+        }
+        0
+    }
+}
+
 noCal: () Cal {
     Cal { "", NO_AXIS, NO_AXIS }
 }
@@ -247,10 +381,12 @@ pub main: () Int32 {
     mode: Str = all.size() > 1 ? all[1] : "watch"
     if mode == "watch" {
         watch()
+    } else if mode == "serve" {
+        serve()
     } else if mode == "measure" {
         measure()
     } else {
-        println("usage: rcmon watch [PORT] | rcmon measure [PORT]   (default port ${DEFAULT_PORT})")
+        println("usage: rcmon watch [PORT] | rcmon measure [PORT] | rcmon serve [HTTP_PORT] [COMx]   (default port ${DEFAULT_PORT})")
         2
     }
 }
