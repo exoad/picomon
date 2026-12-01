@@ -1,23 +1,30 @@
 // The RC reader: times the high pulse of two receiver channels with a pin interrupt on both edges and prints one line of
 // raw widths about 50 times a second over USB serial. It only reports microseconds; what they mean (center, ends, trims)
-// is measured on the host.
+// is measured on the host. The same USB device is also a gamepad for games: steering, throttle and brake axes through
+// the measured calibration (rcpad), sent 100 times a second.
 
 rp2350.rcpulse.Channel as Channel
 rp2350.rcpulse.line as line
+rp2350.rcpad.axes as axes
+rp2350.rcpad.padFor as padFor
 rp2350.timing.Ticker as Ticker
 rp2350.fw.clock as clock
 rp2350.fw.gpio as gpio
 rp2350.fw.usb as usb
 rp2350.fw.edges as edges
+rp2350.fw.gamepad as gamepad
 
 // CH1 (steering) and CH2 (throttle and reverse) on the receiver, wired to these GPIOs.
 CH1_PIN: Int32 = 13
 CH2_PIN: Int32 = 15
 REPORT_US: Int64 = 20000
+// The host polls the gamepad about every 8 to 10 ms; the receiver sends a pulse every 20 ms or so.
+PAD_US: Int64 = 10000
 
 ch1: Mutable<Channel> { }
 ch2: Mutable<Channel> { }
 ticker: Mutable<Ticker> { REPORT_US }
+padTicker: Mutable<Ticker> { PAD_US }
 // Once a second a DBG line says what each pin saw (edges, rejected widths); a host ignores it, it is not a reading.
 diagTicker: Mutable<Ticker> { 1000000 }
 
@@ -45,6 +52,8 @@ snapshot: (c: Channel) Snap {
 }
 
 pub setup: () Void {
+    // First, before the host enumerates the board: the serial port and the gamepad go out in one descriptor.
+    gamepad.begin()
     usb.begin(115200)
     gpio.mode(CH1_PIN, gpio.MODE_INPUT_PULLDOWN)
     gpio.mode(CH2_PIN, gpio.MODE_INPUT_PULLDOWN)
@@ -58,6 +67,12 @@ pub loop: () Void {
         a: Snap = snapshot(ch1)
         b: Snap = snapshot(ch2)
         usb.writeAll("${line(a.widthUs, ch1.fresh(now), b.widthUs, ch2.fresh(now), now)}\n".bytes())
+    }
+    // After the line, and never waiting on the host: a report the endpoint cannot take yet is skipped.
+    if padTicker.due(now) {
+        a: Snap = snapshot(ch1)
+        b: Snap = snapshot(ch2)
+        gamepad.send(axes(padFor(a.widthUs, ch1.fresh(now), b.widthUs, ch2.fresh(now))))
     }
     if diagTicker.due(now) {
         usb.writeAll("DBG ch1 ${ch1.diag()} ch2 ${ch2.diag()}\n".bytes())

@@ -1,0 +1,154 @@
+kira.test as test
+rp2350.rcpad.AXIS_MAX as AXIS_MAX
+rp2350.rcpad.AXES as AXES
+rp2350.rcpad.Pad as Pad
+rp2350.rcpad.REST as REST
+rp2350.rcpad.axes as axes
+rp2350.rcpad.centered as centered
+rp2350.rcpad.curve as curve
+rp2350.rcpad.padFor as padFor
+rp2350.rcpad.pedal as pedal
+
+// rcpad_test: the transmitter as a gamepad (steering, throttle and brake axes from the two channels). The expected
+// numbers are what the bibo console's rcsource.js computes from the same widths and calibration.
+
+same: (t: Suite, got: Int64, want: Int64, what: Str) Void {
+    t.checkStr("${got}", "${want}", what)
+}
+
+// The trigger at rest and the steering centered, with both channels ok.
+TRIGGER_REST: Int64 = 1459
+STEER_CENTER: Int64 = 1443
+
+steer: (widthUs: Int64) Int64 {
+    padFor(widthUs, true, TRIGGER_REST, true).steer
+}
+
+trigger: (widthUs: Int64) Pad {
+    padFor(STEER_CENTER, true, widthUs, true)
+}
+
+theAxesSpanTheReportsRange: (t: Suite) Void {
+    same(t, centered(0), 0, "a centered stick of 0 is 0")
+    same(t, centered(1000), 32767, "a full stick is the top of the range")
+    same(t, centered(-1000), -32767, "and the bottom")
+    same(t, centered(526), 17235, "a part stick scales, rounded toward 0")
+    same(t, centered(-480), -15728, "the same on the negative side")
+    same(t, pedal(0), -32767, "a pedal at rest is the bottom of the range")
+    same(t, pedal(1000), 32767, "a pedal fully down is the top")
+    same(t, pedal(500), 0, "halfway down is the middle")
+    same(t, pedal(1), -32702, "a pedal just touched leaves the bottom")
+    same(t, centered(1500), 32767, "a stick past full clamps")
+    same(t, centered(-1500), -32767, "both ways")
+    same(t, pedal(1500), 32767, "a pedal past full clamps")
+    same(t, pedal(-5), -32767, "and never goes below rest")
+}
+
+theTriggersCurveMatchesTheConsole: (t: Suite) Void {
+    same(t, curve(0), 0, "0 stays 0")
+    same(t, curve(1000), 1000, "full stays full")
+    same(t, curve(-1000), -1000, "full the other way too")
+    same(t, curve(1), 0, "1 rounds down to 0")
+    same(t, curve(2), 1, "2 rounds up to 1")
+    same(t, curve(100), 31, "a small pull is gentle")
+    same(t, curve(-100), -31, "and the same pushed")
+    same(t, curve(250), 86, "a quarter pull")
+    same(t, curve(455), 202, "under half a pull gives a fifth")
+    same(t, curve(800), 598, "most of a pull")
+    same(t, curve(-800), -598, "most of a push")
+    same(t, curve(999), 998, "just short of full")
+    same(t, curve(1500), 1000, "past full clamps")
+    same(t, curve(-1500), -1000, "past full the other way clamps")
+}
+
+theSteeringIsCenteredThroughTheMeasuredAxis: (t: Suite) Void {
+    same(t, steer(1443), 0, "the measured center is 0")
+    same(t, steer(1451), 0, "the edge of the 8 us band is still 0")
+    same(t, steer(1435), 0, "on both sides")
+    same(t, steer(1452), 98, "one us past the band starts moving right")
+    same(t, steer(1434), -98, "and left")
+    same(t, steer(1600), 17235, "the right side scales by its own travel")
+    same(t, steer(1300), -15728, "the left side by its own")
+    same(t, steer(1734), 32767, "the measured right end is full right")
+    same(t, steer(1154), -32767, "the measured left end is full left")
+    same(t, steer(2000), 32767, "past the right end clamps")
+    same(t, steer(1000), -32767, "past the left end clamps")
+}
+
+theTriggerSplitsIntoThrottleAndBrake: (t: Suite) Void {
+    rest: Pad = trigger(1459)
+    same(t, rest.throttle, -AXIS_MAX, "at rest the throttle is up")
+    same(t, rest.brake, -AXIS_MAX, "and so is the brake")
+    same(t, trigger(1499).throttle, -AXIS_MAX, "a finger resting inside the 40 us band is no throttle")
+    same(t, trigger(1419).brake, -AXIS_MAX, "and no brake")
+    same(t, trigger(1500).throttle, -32702, "one step past the band starts the throttle")
+    same(t, trigger(1418).brake, -32702, "and the brake")
+    full: Pad = trigger(1962)
+    same(t, full.throttle, AXIS_MAX, "the measured high end is full throttle")
+    same(t, full.brake, -AXIS_MAX, "with the brake up")
+    stop: Pad = trigger(946)
+    same(t, stop.brake, AXIS_MAX, "the measured low end is full brake")
+    same(t, stop.throttle, -AXIS_MAX, "with the throttle up")
+    same(t, trigger(1710).throttle, -19530, "a part pull goes through the curve")
+    same(t, trigger(1710).brake, -AXIS_MAX, "and leaves the brake up")
+    same(t, trigger(1300).brake, -27132, "a part push goes through the curve")
+    same(t, trigger(1300).throttle, -AXIS_MAX, "and leaves the throttle up")
+    same(t, trigger(1600).throttle, -27984, "a light pull")
+    same(t, trigger(1200).brake, -19136, "a firm push")
+    same(t, trigger(2100).throttle, AXIS_MAX, "past the high end clamps")
+    same(t, trigger(900).brake, AXIS_MAX, "past the low end clamps")
+    both: Mutable<Int32> = 0
+    for w: Int64 in 900..2101 {
+        p: Pad = trigger(w)
+        if p.throttle > -AXIS_MAX && p.brake > -AXIS_MAX {
+            both += 1
+        }
+    }
+    same(t, both as Int64, 0, "no width presses throttle and brake at once")
+}
+
+aStaleChannelRestsItsOwnAxes: (t: Suite) Void {
+    lost1: Pad = padFor(1734, false, 1962, true)
+    same(t, lost1.steer, 0, "a stale steering channel centers the steering")
+    same(t, lost1.throttle, AXIS_MAX, "while the trigger still drives")
+    lost2: Pad = padFor(1734, true, 1962, false)
+    same(t, lost2.throttle, -AXIS_MAX, "a stale trigger channel lets the throttle up")
+    same(t, lost2.brake, -AXIS_MAX, "and the brake")
+    same(t, lost2.steer, 32767, "while the steering still steers")
+    braking: Pad = padFor(1443, true, 946, false)
+    same(t, braking.brake, -AXIS_MAX, "a stale trigger held at full brake lets the brake up too")
+    none: Pad = padFor(0, false, 0, false)
+    same(t, none.steer, REST.steer, "no pulses at all is the rest pad: centered")
+    same(t, none.throttle, REST.throttle, "no throttle")
+    same(t, none.brake, REST.brake, "no brake")
+    same(t, REST.steer, 0, "the rest pad is centered")
+    same(t, REST.throttle, -AXIS_MAX, "with the throttle up")
+    same(t, REST.brake, -AXIS_MAX, "and the brake up")
+}
+
+theReportCarriesEachAxisInItsSlot: (t: Suite) Void {
+    a: List<Int64> = axes(Pad { 1111, 2222, 3333 })
+    same(t, a.size() as Int64, AXES as Int64, "six axes, as the gamepad report has")
+    if a.size() == 6 {
+        same(t, a[0], 1111, "X is the steering")
+        same(t, a[1], 0, "Y is unused and centered")
+        same(t, a[2], 2222, "Z is the throttle")
+        same(t, a[3], 3333, "Rz is the brake")
+        same(t, a[4], 0, "Rx is unused and centered")
+        same(t, a[5], 0, "Ry is unused and centered")
+    }
+    r: List<Int64> = axes(REST)
+    t.checkStr("${r[0]} ${r[1]} ${r[2]} ${r[3]} ${r[4]} ${r[5]}", "0 0 -32767 -32767 0 0", "at rest: centered, both pedals up")
+}
+
+
+pub main: () Int32 {
+    t: Suite { title = "rcpad_test - the transmitter as a gamepad (axes, curve, split, stale, report)" }
+    theAxesSpanTheReportsRange(t)
+    theTriggersCurveMatchesTheConsole(t)
+    theSteeringIsCenteredThroughTheMeasuredAxis(t)
+    theTriggerSplitsIntoThrottleAndBrake(t)
+    aStaleChannelRestsItsOwnAxes(t)
+    theReportCarriesEachAxisInItsSlot(t)
+    t.finish()
+}

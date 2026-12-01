@@ -1,0 +1,64 @@
+// The transmitter as a game controller: the receiver's two channels as gamepad axes, through the measured calibration.
+// Steering is one centered axis. The trigger splits into throttle and brake, two pedal axes that rest at the bottom of
+// the range as a racing wheel's pedals do, so a game binds each on its own. A stale channel leaves its own axes at
+// rest. Values are the HID report's, -32767 to 32767.
+
+rp2350.rccal.Axis as Axis
+rp2350.rccal.stick as stick
+rp2350.rccal.STICK_MAX as STICK_MAX
+
+pub AXIS_MAX: Int64 = 32767
+// Measured on the transmitter, 2026-11-29, the bibo console's DEFAULT_CAL: CH1 steers (hi is full right), CH2 is the
+// trigger (hi is full throttle, lo full brake). A finger resting on the trigger sits 20 to 30 us off center: band 40.
+pub STEER: Axis { 1443, 1154, 1734, 8 }
+pub TRIGGER: Axis { 1459, 946, 1962, 40 }
+// The console's trigger curve: 30 percent linear, 70 percent cubic, so the low speeds get most of the travel.
+pub EXPO_PCT: Int64 = 70
+
+pub Pad: Any {
+    pub steer: Int64
+    pub throttle: Int64
+    pub brake: Int64
+}
+
+// Centered, both pedals up: what a stale or silent receiver gives.
+pub REST: Pad { 0, -AXIS_MAX, -AXIS_MAX }
+
+clampStick: (m: Int64) Int64 {
+    m > STICK_MAX ? STICK_MAX : m
+}
+
+// A stick (-1000 to 1000) through the trigger curve, rounded half away from 0 as the console rounds. In whole numbers:
+// the stick cubed is over 10^6 and the percents over 100, so 10^8 is one stick step.
+pub curve: (s: Int64) Int64 {
+    m: Int64 = clampStick(s < 0 ? -s : s)
+    one: Int64 = 100 * STICK_MAX * STICK_MAX
+    y: Int64 = ((100 - EXPO_PCT) * m * STICK_MAX * STICK_MAX + EXPO_PCT * m * m * m + one / 2) / one
+    s < 0 ? -y : y
+}
+
+// A stick as a centered axis, rounded toward 0.
+pub centered: (s: Int64) Int64 {
+    m: Int64 = clampStick(s < 0 ? -s : s) * AXIS_MAX / STICK_MAX
+    s < 0 ? -m : m
+}
+
+// How far a pedal is down (0 to 1000) as an axis that rests at the bottom.
+pub pedal: (v: Int64) Int64 {
+    -AXIS_MAX + clampStick(v < 0 ? 0 : v) * 2 * AXIS_MAX / STICK_MAX
+}
+
+// The pad for one reading: each channel's last width and whether it is ok (fresh).
+pub padFor: (ch1: Int64, ok1: Bool, ch2: Int64, ok2: Bool) Pad {
+    t: Int64 = ok2 ? curve(stick(ch2, TRIGGER)) : 0
+    Pad { ok1 ? centered(stick(ch1, STEER)) : 0, pedal(t > 0 ? t : 0), pedal(t < 0 ? -t : 0) }
+}
+
+pub AXES: Size = 6
+
+// The six axes in the order the gamepad report carries them (arduino-pico's hid_gamepad16_report_t): X, Y, Z, Rz, Rx,
+// Ry. X steers, Z is the throttle and Rz the brake (bars in Windows' game controller panel, where Y would share the
+// crosshair with X); Y, Rx and Ry stay centered.
+pub axes: (p: Pad) List<Int64> {
+    @listOf(p.steer, 0, p.throttle, p.brake, 0, 0)
+}
