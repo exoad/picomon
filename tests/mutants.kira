@@ -112,7 +112,7 @@ runQuiet: (line: Str) Int32 {
 
 // Compiles the tests (and so the library's py) from tests/, then runs them.
 checkHost: () Str {
-    runQuiet("cd /d tests && ${KIRA} --target py") != 0 ? "not viable" : runQuiet("${PY} tests\\rp2350_test_kira.py") != 0 || runQuiet("${PY} tests\\rcpulse_test_kira.py") != 0 || runQuiet("${PY} tests\\rccal_test_kira.py") != 0 ? "killed" : "passes"
+    runQuiet("cd /d tests && ${KIRA} --target py") != 0 ? "not viable" : runQuiet("${PY} tests\\rp2350_test_kira.py") != 0 || runQuiet("${PY} tests\\rcpulse_test_kira.py") != 0 || runQuiet("${PY} tests\\rccal_test_kira.py") != 0 || runQuiet("${PY} tests\\rcserve_test_kira.py") != 0 ? "killed" : "passes"
 }
 
 // Regenerates the firmware from the root, then builds pico2 against the SDK headers.
