@@ -1,0 +1,58 @@
+// The board as a USB gamepad beside its serial port: arduino-pico's Joystick, a HID device on the core's own USB stack,
+// so the host sees one composite device (the CDC serial port, then the HID gamepad) and needs no driver. The report has
+// six 16-bit axes (-32767 to 32767), a hat and 32 buttons; only the axes are used here.
+
+@_opaque @_extern(cpp = "Joystick_", header = "Joystick.h") RawJoystick: Mutable<Any> {
+    pub @_mutates @_extern(cpp = "begin") begin: () Void
+    pub @_mutates @_extern(cpp = "use16bit") use16bit: () Void
+    pub @_mutates @_extern(cpp = "useManualSend") useManualSend: (manual: Bool) Void
+    pub @_mutates @_extern(cpp = "X") x: (v: Int32) Void
+    pub @_mutates @_extern(cpp = "Y") y: (v: Int32) Void
+    pub @_mutates @_extern(cpp = "Z") z: (v: Int32) Void
+    pub @_mutates @_extern(cpp = "Zrotate") rz: (v: Int32) Void
+    // The library's sliders are the report's Rx and Ry.
+    pub @_mutates @_extern(cpp = "sliderLeft") rx: (v: Int32) Void
+    pub @_mutates @_extern(cpp = "sliderRight") ry: (v: Int32) Void
+    pub @_mutates @_extern(cpp = "send_now") sendNow: () Void
+}
+
+@_extern(cpp = "&Joystick", header = "Joystick.h") JOYSTICK: RawJoystick
+
+@_opaque @_extern(cpp = "USBClass", header = "USB.h") RawUsbStack: Mutable<Any> {
+    pub @_mutates @_extern(cpp = "setVIDPID") setVidPid: (vid: UInt16, pid: UInt16) Void
+}
+
+@_extern(cpp = "&USB", header = "USB.h") USB_STACK: RawUsbStack
+
+// The board's own USB ids, as its build defines them.
+@_extern(cpp = "USBD_VID", header = "Arduino.h") BOARD_VID: Int32
+@_extern(cpp = "USBD_PID", header = "Arduino.h") BOARD_PID: Int32
+
+// Whether the gamepad's endpoint has taken the last report (false before the host has the device).
+@_extern(cpp = "tud_hid_ready", header = "tusb.h") rawReady: () Bool
+
+// Adds the gamepad to the board's USB device. Call it first in setup, before the host enumerates the board, so the
+// serial port and the gamepad go out in one descriptor. The board keeps its own VID:PID: the core would flip a PID bit
+// for a joystick, and Windows would then file the board as a new device with a new COM port number.
+pub begin: () Void {
+    USB_STACK.setVidPid(BOARD_VID as UInt16, BOARD_PID as UInt16)
+    JOYSTICK.use16bit()
+    JOYSTICK.useManualSend(true)
+    JOYSTICK.begin()
+}
+
+// Sends the six axes (X, Y, Z, Rz, Rx, Ry) as one report, only when the endpoint is free, so the caller never waits on
+// the host; a report not sent is replaced by the next. Anything but six axes sends nothing.
+pub send: (axes: List<Int64>) Bool {
+    ok: Bool = axes.size() == 6 && rawReady()
+    if ok {
+        JOYSTICK.x(axes[0] as Int32)
+        JOYSTICK.y(axes[1] as Int32)
+        JOYSTICK.z(axes[2] as Int32)
+        JOYSTICK.rz(axes[3] as Int32)
+        JOYSTICK.rx(axes[4] as Int32)
+        JOYSTICK.ry(axes[5] as Int32)
+        JOYSTICK.sendNow()
+    }
+    ok
+}

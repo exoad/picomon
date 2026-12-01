@@ -37,6 +37,7 @@ pub main: () Int32 {
     ok = step("rc pulse tests", runQuiet("${PY} tests\\rcpulse_test_kira.py")) && ok
     ok = step("rc calibration tests", runQuiet("${PY} tests\\rccal_test_kira.py")) && ok
     ok = step("rc relay tests", runQuiet("${PY} tests\\rcserve_test_kira.py")) && ok
+    ok = step("rc gamepad tests", runQuiet("${PY} tests\\rcpad_test_kira.py")) && ok
     ok = step("compile firmware (cpp)", runQuiet("${KIRA_ROOT} --target cpp")) && ok
     for e: Str in ENVS {
         ok = step("build firmware ${e}", runQuiet("${PIO} run -e ${e}")) && ok
